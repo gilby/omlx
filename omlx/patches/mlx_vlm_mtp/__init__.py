@@ -77,7 +77,7 @@ def apply_mlx_vlm_mtp_patch() -> bool:
     return True
 
 
-def apply_mlx_vlm_mtp_runtime_patch() -> bool:
+def apply_mlx_vlm_mtp_runtime_patch(model_type: str | None = None) -> bool:
     """Apply the mlx-vlm runtime MTP patches (attach MTPModule, mtp_forward).
 
     Distinct from ``apply_mlx_vlm_mtp_patch``: that one only patches
@@ -102,6 +102,38 @@ def apply_mlx_vlm_mtp_runtime_patch() -> bool:
         qwen35_moe_vlm_runtime,
         qwen35_vlm_runtime,
     )
+
+    # Apply ONLY the runtime for the architecture being loaded when we know it.
+    #
+    # These patches rebind methods on shared parent classes, and other archs
+    # subclass them -- qwen4_exp's LanguageModel/GatedDeltaNet/Attention all
+    # derive from qwen3_5's. Applying the qwen3_5 runtime while a qwen4_exp
+    # model is already resident rewrites that live model's trunk __call__, and
+    # it then fails with "Qwen4 Lightning MTP expects hidden shape
+    # [batch, tokens, hc_count * hidden_size]". Unknown model_type falls back to
+    # the historical apply-everything behaviour.
+    _BY_TYPE = {
+        "qwen3_5": (qwen35_vlm_runtime,),
+        "qwen3_5_moe": (qwen35_moe_vlm_runtime, qwen35_vlm_runtime),
+        "gemma4": (gemma4_vlm_runtime,),
+        "gemma4_unified": (gemma4_vlm_runtime,),
+        "inkling": (inkling_vlm_runtime,),
+        "glm5_next": (glm5_next_vlm_runtime,),
+    }
+    only = _BY_TYPE.get(model_type) if model_type else None
+    if only is not None:
+        applied = False
+        for mod in only:
+            if mod.apply():
+                applied = True
+            else:
+                logger.debug(
+                    "%s runtime MTP patch did not apply", mod.__name__
+                )
+        logger.debug(
+            "mlx-vlm MTP runtime patch scoped to model_type=%s", model_type
+        )
+        return applied
 
     moe_ok = qwen35_moe_vlm_runtime.apply()
     if not moe_ok:
