@@ -443,7 +443,11 @@ def _patch_language_model(g5_lang: Any) -> None:
             self.mtp = [g5_lang.Glm5NextMTPBlock(args) for _ in range(n_mtp)]
         if self._omlx_mtp_decode_enabled:
             self._omlx_mtp_chain = True
-            self._omlx_mtp_depth = get_mtp_depth()
+            # PoolingCache's cross-boundary undo log covers at most 8 rows
+            # per update; a depth-8 chain verifies k+1 = 9 rows, which the
+            # DSA indexer pool could not rewind on a full rejection. The
+            # admin setting allows 8, so cap here.
+            self._omlx_mtp_depth = min(7, get_mtp_depth())
             self._omlx_mtp_head_clone = False
             # Same 8-of-N routing economics as GLM-5.2: each extra verify row
             # pulls a nearly disjoint expert set, so the adaptive depth
@@ -570,12 +574,13 @@ def _patch_language_model(g5_lang: Any) -> None:
                 if trim > 0:
                     if getattr(c, "offset", None) is not None and c.offset >= trim:
                         c.offset -= trim
-                    adv = getattr(c, "advance", None)
-                    if callable(adv) and (
-                        getattr(c, "lengths", None) is not None
-                        or getattr(c, "left_padding", None) is not None
-                    ):
-                        adv(-trim)  # lengths += trim, left_padding += trim
+                    else:
+                        adv = getattr(c, "advance", None)
+                        if callable(adv) and (
+                            getattr(c, "lengths", None) is not None
+                            or getattr(c, "left_padding", None) is not None
+                        ):
+                            adv(-trim)  # lengths += trim, left_padding += trim
             elif trim > 0:
                 if not c.is_trimmable():
                     logger.warning(
@@ -722,13 +727,74 @@ def _patch_language_model(g5_lang: Any) -> None:
         )
         return out
 
+    def mtp_clamp_accept(self, caches, accepted, num_drafts):
+        """Lower the accept count when a sparse cache could not undo the tail.
+
+        PoolingCache's undo log is finite; when the rejected tail exceeds what
+        it can rewind, accepting fewer tokens (a smaller rollback) is always
+        correct. The generator wraps the return in ``int(...)``.
+        """
+        m = _scalar_int(accepted)
+        k = _scalar_int(num_drafts)
+        while m > 0:
+            need = k - m
+            if need <= 0:
+                return m
+            ok = True
+            for c in caches:
+                if c is None or type(c).__name__ in (
+                    "ArraysCache",
+                    "SizedArraysCache",
+                ):
+                    continue
+                subs = getattr(c, "caches", None)
+                targets = list(subs) if isinstance(subs, (list, tuple)) else [c]
+                for sc in targets:
+                    trimmable = getattr(sc, "is_trimmable", None)
+                    if callable(trimmable) and not trimmable():
+                        ok = False
+                        break
+                    can_undo = getattr(sc, "_can_undo", None)
+                    # PoolingCache.remainder is per-sequence (a list); the
+                    # conservative bound for "can this trim" is the minimum.
+                    rem = getattr(sc, "remainder", 0)
+                    rem = _scalar_int(rem)
+                    if callable(can_undo) and need > rem and not can_undo(need):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok:
+                return m
+            m -= 1
+        return m
+
     cls.__init__ = __init__
     cls.__call__ = __call__
     cls.mtp_forward = mtp_forward
     cls.make_mtp_cache = make_mtp_cache
     cls.rollback_speculative_cache = rollback_speculative_cache
+    cls.mtp_clamp_accept = mtp_clamp_accept
     cls.sanitize = sanitize
     cls._omlx_mtp_runtime_patched = True
+
+
+def _scalar_int(v, default=0):
+    """Best-effort scalar int from int | float | bool | list | tuple | mx.array.
+
+    Some generator paths carry per-sequence counts as (possibly nested) lists
+    even at batch size 1; the conservative scalar is the minimum.
+    """
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, (list, tuple)):
+        return min((_scalar_int(x, default) for x in v), default=default)
+    try:
+        return int(v.item() if hasattr(v, "item") else v)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def _is_mtp_named(key: str) -> bool:
@@ -805,4 +871,14 @@ def _patch_vlm_model_adapter() -> None:
             )
 
         VLMModelAdapter.rollback_speculative_cache = rollback_speculative_cache
+
+    if not hasattr(VLMModelAdapter, "mtp_clamp_accept"):
+
+        def mtp_clamp_accept(self, cache, accepted, num_drafts):
+            fn = getattr(self._language_model, "mtp_clamp_accept", None)
+            if not callable(fn):
+                return accepted
+            return fn(cache, accepted, num_drafts)
+
+        VLMModelAdapter.mtp_clamp_accept = mtp_clamp_accept
     VLMModelAdapter._omlx_glm5_mtp_adapter_patched = True

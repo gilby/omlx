@@ -278,7 +278,8 @@ def test_rollback_matches_the_recurrent_cache_family(applied, config, monkeypatc
 
     _Recurrent.__name__ = "SizedArraysCache"
 
-    def fake_gdu(q, k, v, a, b, A_log, dt_bias, state=None, lower_bound=None):
+    def fake_gdu(q, k, v, a, b, A_log, dt_bias, state=None, lower_bound=None,
+                 mask=None):
         seen.append("replayed")
         return None, mx.zeros((1, 1, 1, 1))
 
@@ -295,3 +296,68 @@ def test_rollback_matches_the_recurrent_cache_family(applied, config, monkeypatc
 
     assert seen == ["replayed"], "SizedArraysCache must take the recurrent path"
     assert c.offset == 1, f"offset must rewind by the rejected count, got {c.offset}"
+
+
+def test_rollback_passes_the_gate_mask_to_the_replay(applied, config, monkeypatch):
+    """The replay must run the kernel with the mask the verify forward used,
+    sliced to the accepted prefix -- otherwise the replayed recurrent state is
+    not the state a genuine n-token forward would have produced."""
+    import mlx_lm.models.cache as cache_mod
+
+    seen_masks = []
+
+    def fake_gdu(q, k, v, a, b, A_log, dt_bias, state=None, lower_bound=None,
+                 mask=None):
+        seen_masks.append(mask)
+        return None, mx.zeros((1, 1, 1, 1))
+
+    monkeypatch.setattr(applied, "gated_delta_update", fake_gdu, raising=False)
+
+    c = cache_mod.ArraysCache(size=2)
+    K = 4
+    full_mask = mx.ones((1, 4), dtype=mx.bool_)
+    gdn = [(mx.zeros((1, 4, 1, 1)),) * 5 + (mx.zeros((1, 1)), mx.zeros((1, 1)),
+           None, mx.zeros((1, 4 + K - 1, 2)), K, 0.0, full_mask)]
+
+    host = _Host(config)
+    # accepted=1 of block 4 -> replay n=2 positions
+    applied.LanguageModel.rollback_speculative_cache(host, [c], gdn, 1, 4)
+
+    assert len(seen_masks) == 1
+    assert seen_masks[0] is not None, "gate mask must reach the replay kernel"
+    assert seen_masks[0].shape == (1, 2), (
+        f"mask must be sliced to the accepted prefix, got {seen_masks[0].shape}"
+    )
+
+
+def test_rollback_rewinds_the_advance_position(applied, config, monkeypatch):
+    """Production recurrent caches carry NO .offset -- their position lives in
+    lengths/left_padding, advanced by cache.advance(S) during the verify
+    forward. The rewind must undo exactly that, or the recurrent layers drift
+    ahead of the KV layers by `trim` on every partial accept."""
+    import mlx_lm.models.cache as cache_mod
+
+    def fake_gdu(q, k, v, a, b, A_log, dt_bias, state=None, lower_bound=None,
+                 mask=None):
+        return None, mx.zeros((1, 1, 1, 1))
+
+    monkeypatch.setattr(applied, "gated_delta_update", fake_gdu, raising=False)
+
+    c = cache_mod.ArraysCache(size=2)
+    assert getattr(c, "offset", None) is None, (
+        "precondition: production ArraysCache has no offset attribute"
+    )
+    # advance(S) does lengths -= S; simulate the post-verify state.
+    c.lengths = mx.array([0])
+    K = 4
+    gdn = [(mx.zeros((1, 4, 1, 1)),) * 5 + (mx.zeros((1, 1)), mx.zeros((1, 1)),
+           None, mx.zeros((1, 4 + K - 1, 2)), K, 0.0, None)]
+
+    host = _Host(config)
+    # accepted=0 of block 4 -> trim=3 -> advance(-3) -> lengths += 3
+    applied.LanguageModel.rollback_speculative_cache(host, [c], gdn, 0, 4)
+
+    assert int(c.lengths[0]) == 3, (
+        f"advance-based position must rewind by the rejected count, "
+        f"got lengths={c.lengths}"
+    )

@@ -119,6 +119,11 @@ def apply_mlx_vlm_mtp_runtime_patch(model_type: str | None = None) -> bool:
         "gemma4_unified": (gemma4_vlm_runtime,),
         "inkling": (inkling_vlm_runtime,),
         "glm5_next": (glm5_next_vlm_runtime,),
+        # Self-managed archs: MTP lives in their own compat layer and must
+        # never receive this sweep (an empty tuple applies nothing). Today
+        # qwen4_exp does not route through here, but the unknown-type
+        # fallback applies EVERYTHING, which is exactly the hazard.
+        "qwen4_exp": (),
     }
     only = _BY_TYPE.get(model_type) if model_type else None
     if only is not None:
