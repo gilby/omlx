@@ -286,18 +286,22 @@ def _patch_linear_attention(g5_lang: Any) -> None:
         A_log = fg.A_log.reshape(self.num_heads, 1)
         dt_bias = fg.dt_bias.reshape(self.num_heads, self.head_dim)
         lower_bound = fg.safe_gate_lower_bound
+        # Resolve the gate mask ONCE and stash it: the rollback replay has to
+        # run the kernel with the same mask the real forward used, or the
+        # replayed state is not the state an n-token forward would produce.
+        gd_mask = mask if mask is not None and mask.dtype == mx.bool_ else None
         if gdn_sink is not None:
             # Entry state + block inputs; rollback replays the accepted prefix.
             gdn_sink.append(
                 (
                     q, k, v, a, b_o, A_log, dt_bias, state,
-                    conv_input, self.conv_kernel_size, lower_bound,
+                    conv_input, self.conv_kernel_size, lower_bound, gd_mask,
                 )
             )
         out, state = gated_delta_update(
             q, k, v, a, b_o, A_log, dt_bias,
             state=state,
-            mask=mask if mask is not None and mask.dtype == mx.bool_ else None,
+            mask=gd_mask,
             lower_bound=lower_bound,
         )
         if cache is not None:
@@ -539,22 +543,39 @@ def _patch_language_model(g5_lang: Any) -> None:
                         gdn_idx,
                     )
                     return 0
+                entry = gdn_states[gdn_idx]
+                # 12-tuple carries the gate mask; tolerate the 11-tuple form.
                 (q_, k_, v_, a_, b_, A_log_, dt_bias_, init_state,
-                 conv_input, K, lb) = gdn_states[gdn_idx]
+                 conv_input, K, lb) = entry[:11]
+                gd_mask_ = entry[11] if len(entry) > 11 else None
                 gdn_idx += 1
                 _, state_n = gated_delta_update(
                     q_[:, :n], k_[:, :n], v_[:, :n], a_[:, :n], b_[:, :n],
                     A_log_, dt_bias_, state=init_state, lower_bound=lb,
+                    mask=gd_mask_[:, :n] if gd_mask_ is not None else None,
                 )
                 c[1] = state_n
                 c[0] = conv_input[:, n : n + K - 1]
                 # The verify forward advanced this cache by the whole block.
-                # Restoring the state does not undo that, and unlike the
-                # sparse caches there is no trim() here to do it, so rewind
-                # explicitly or the recurrent layers drift ahead of the KV
-                # layers by `trim` on every partial accept.
-                if trim > 0 and getattr(c, "offset", 0) >= trim:
-                    c.offset -= trim
+                # Restoring the state does not undo that, and unlike the sparse
+                # caches there is no trim() here to do it.
+                #
+                # NOTE: a plain `c.offset -= trim` is dead code here. Neither
+                # ArraysCache nor SizedArraysCache defines `offset`, and nothing
+                # in omlx or mlx_lm sets one on a recurrent cache, so
+                # getattr(c, "offset", 0) is 0 and the guard never passes. The
+                # real over-advance is `cache.advance(S)` in the patched linear
+                # attention, and ArraysCache.advance(N) does
+                # `lengths -= N; left_padding -= N`. Undo exactly that.
+                if trim > 0:
+                    if getattr(c, "offset", None) is not None and c.offset >= trim:
+                        c.offset -= trim
+                    adv = getattr(c, "advance", None)
+                    if callable(adv) and (
+                        getattr(c, "lengths", None) is not None
+                        or getattr(c, "left_padding", None) is not None
+                    ):
+                        adv(-trim)  # lengths += trim, left_padding += trim
             elif trim > 0:
                 if not c.is_trimmable():
                     logger.warning(
